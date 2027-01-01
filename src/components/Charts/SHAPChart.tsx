@@ -22,6 +22,39 @@ type SHAPChartProps = {
   data: SHAPDataItem[];
 };
 
+function CustomTooltip({
+  active,
+  payload,
+}: {
+  active?: boolean;
+  payload?: { payload: SHAPDataItem }[];
+}) {
+  if (active && payload && payload.length) {
+    const dataPoint = payload[0].payload as SHAPDataItem;
+    const isPositive = dataPoint.impact_value > 0;
+    return (
+      <div className="rounded-lg border border-stroke bg-white p-3 shadow-lg dark:border-dark-3 dark:bg-dark-2">
+        <p className="mb-1 font-bold text-dark dark:text-white">
+          {dataPoint.feature_name}
+        </p>
+        <p
+          className={`text-sm font-semibold ${
+            isPositive ? "text-green" : "text-red"
+          }`}
+        >
+          Dampak: {dataPoint.impact_value.toFixed(4)}
+        </p>
+        {dataPoint.suggestion_text && (
+          <p className="mt-2 max-w-xs text-xs text-dark-4 dark:text-dark-6">
+            {dataPoint.suggestion_text}
+          </p>
+        )}
+      </div>
+    );
+  }
+  return null;
+}
+
 export function SHAPChart({ data }: SHAPChartProps) {
   if (!data || data.length === 0) {
     return (
@@ -42,39 +75,6 @@ export function SHAPChart({ data }: SHAPChartProps) {
   const sortedData = [...formattedData].sort(
     (a, b) => Math.abs(b.impact_value) - Math.abs(a.impact_value),
   );
-
-  const CustomTooltip = ({
-    active,
-    payload,
-  }: {
-    active?: boolean;
-    payload?: { payload: SHAPDataItem }[];
-  }) => {
-    if (active && payload && payload.length) {
-      const dataPoint = payload[0].payload as SHAPDataItem;
-      const isPositive = dataPoint.impact_value > 0;
-      return (
-        <div className="rounded-lg border border-stroke bg-white p-3 shadow-lg dark:border-dark-3 dark:bg-dark-2">
-          <p className="mb-1 font-bold text-dark dark:text-white">
-            {dataPoint.feature_name}
-          </p>
-          <p
-            className={`text-sm font-semibold ${
-              isPositive ? "text-green" : "text-red"
-            }`}
-          >
-            Dampak: {dataPoint.impact_value.toFixed(4)}
-          </p>
-          {dataPoint.suggestion_text && (
-            <p className="mt-2 max-w-xs text-xs text-dark-4 dark:text-dark-6">
-              {dataPoint.suggestion_text}
-            </p>
-          )}
-        </div>
-      );
-    }
-    return null;
-  };
 
   return (
     <div className="h-96 w-full">

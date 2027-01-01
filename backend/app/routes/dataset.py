@@ -1,10 +1,10 @@
-from threading import Thread
+from threading import Thread, Lock
 
 from flask import Blueprint, request, jsonify, current_app
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from .. import db
 from ..models import Dataset, Student, Prediction, SHAPAnalysis, User
-from ..services.ml_service import MLService
+from ..services.ml_service import get_ml_service
 from ..utils import role_required
 import pandas as pd
 import io
@@ -18,6 +18,8 @@ Provides API endpoints for uploading and asynchronously processing student datas
 dataset_bp = Blueprint('dataset', __name__)
 STUDENT_COLUMN_NAMES = set(Student.__table__.columns.keys())
 DATASET_JOB_PROGRESS = {}
+_JOB_PROGRESS_LOCK = Lock()
+_MAX_TRACKED_JOBS = 50
 JOB_PHASE_LABELS = {
     'queued': 'Menunggu diproses',
     'validating': 'Memvalidasi file',
@@ -70,7 +72,7 @@ def upsert_student_user(nisn, nama_siswa, email=None, student_payload=None):
     default_password_hash = generate_password_hash(normalized_nisn)
 
     student = Student.query.filter_by(nisn=normalized_nisn).first()
-    user = User.query.get(student.user_id) if student and student.user_id else None
+    user = db.session.get(User, student.user_id) if student and student.user_id else None
 
     if not user and student_user_email:
         user = User.query.filter_by(email=student_user_email).first()
@@ -137,21 +139,28 @@ def ensure_student_user_link(student):
     return created_user
 
 
-def set_job_progress(dataset_id, *, phase=None, current=0, total=0, message=None, status=None):
-    progress = DATASET_JOB_PROGRESS.setdefault(dataset_id, {})
-    if phase is not None:
-        progress['phase'] = phase
-        progress['phase_label'] = JOB_PHASE_LABELS.get(phase, phase)
-    if current is not None:
-        progress['current'] = current
-    if total is not None:
-        progress['total'] = total
-    if message is not None:
-        progress['message'] = message
-    if status is not None:
-        progress['status'] = status
-    DATASET_JOB_PROGRESS[dataset_id] = progress
-    return progress
+def set_job_progress(dataset_id, *, phase=None, current=0, total=0, message=None, status=None, errors=None):
+    with _JOB_PROGRESS_LOCK:
+        if len(DATASET_JOB_PROGRESS) >= _MAX_TRACKED_JOBS and dataset_id not in DATASET_JOB_PROGRESS:
+            oldest_key = next(iter(DATASET_JOB_PROGRESS))
+            DATASET_JOB_PROGRESS.pop(oldest_key, None)
+
+        progress = DATASET_JOB_PROGRESS.setdefault(dataset_id, {})
+        if phase is not None:
+            progress['phase'] = phase
+            progress['phase_label'] = JOB_PHASE_LABELS.get(phase, phase)
+        if current is not None:
+            progress['current'] = current
+        if total is not None:
+            progress['total'] = total
+        if message is not None:
+            progress['message'] = message
+        if status is not None:
+            progress['status'] = status
+        if errors is not None:
+            progress['errors'] = errors[:100]
+        DATASET_JOB_PROGRESS[dataset_id] = progress
+        return dict(progress)
 
 
 def _process_dataset_job(app, dataset_id, rows):
@@ -161,7 +170,7 @@ def _process_dataset_job(app, dataset_id, rows):
     Updates the global DATASET_JOB_PROGRESS dictionary with its status.
     """
     with app.app_context():
-        ml = MLService()
+        ml = get_ml_service()
         success = 0
         created_accounts = 0
         errors = []
@@ -175,17 +184,10 @@ def _process_dataset_job(app, dataset_id, rows):
                 total=total_rows,
                 message='Menyiapkan pembuatan akun siswa',
                 status='processing',
+                errors=[],
             )
             for idx, row in enumerate(rows):
                 try:
-                    set_job_progress(
-                        dataset_id,
-                        phase='validating',
-                        current=idx,
-                        total=total_rows,
-                        message=f'Memvalidasi baris {idx + 1} dari {total_rows}',
-                        status='processing',
-                    )
                     raw_data = {key: clean_value(value) for key, value in row.items()}
 
                     nisn = raw_data.get('nisn')
@@ -204,17 +206,6 @@ def _process_dataset_job(app, dataset_id, rows):
                     student, user, created_user = upsert_student_user(nisn, nama, email, student_payload=student_payload)
                     created_accounts += 1 if created_user else 0
 
-                    set_job_progress(
-                        dataset_id,
-                        phase='predicting',
-                        current=idx,
-                        total=total_rows,
-                        message=f'Menjalankan prediksi untuk baris {idx + 1} dari {total_rows}',
-                        status='processing',
-                    )
-
-                    db.session.commit()
-
                     result = ml.predict(student_payload)
                     pred = Prediction(
                         student_id=student.id,
@@ -225,15 +216,6 @@ def _process_dataset_job(app, dataset_id, rows):
                     db.session.add(pred)
                     db.session.flush()
 
-                    set_job_progress(
-                        dataset_id,
-                        phase='saving_results',
-                        current=idx + 1,
-                        total=total_rows,
-                        message=f'Sedang menyimpan hasil baris {idx + 1} dari {total_rows}',
-                        status='processing',
-                    )
-
                     for shap_item in result['shap_analysis']:
                         db.session.add(SHAPAnalysis(
                             prediction_id=pred.id,
@@ -242,21 +224,27 @@ def _process_dataset_job(app, dataset_id, rows):
                             suggestion_text=shap_item['suggestion_text']
                         ))
 
-                    db.session.commit()
                     success += 1
+                    if success % 10 == 0 or idx + 1 == total_rows:
+                        dataset_entry = db.session.get(Dataset, dataset_id)
+                        if dataset_entry:
+                            dataset_entry.row_count = success
+                    db.session.commit()
 
-                    dataset_entry = Dataset.query.get(dataset_id)
-                    if dataset_entry:
-                        dataset_entry.row_count = success
-                        db.session.commit()
+                    set_job_progress(
+                        dataset_id,
+                        phase='saving_results',
+                        current=idx + 1,
+                        total=total_rows,
+                        message=f'Menyimpan hasil baris {idx + 1} dari {total_rows}',
+                        status='processing',
+                    )
                 except Exception as row_error:
-                    import traceback
-                    traceback.print_exc()
-                    print(f"Row {idx} failed with error: {row_error}")
                     db.session.rollback()
+                    current_app.logger.warning('Row %d failed: %s', idx, row_error)
                     errors.append({'row': idx, 'error': str(row_error)})
 
-            dataset_entry = Dataset.query.get(dataset_id)
+            dataset_entry = db.session.get(Dataset, dataset_id)
             if dataset_entry:
                 dataset_entry.row_count = success
                 dataset_entry.status = 'completed'
@@ -268,10 +256,11 @@ def _process_dataset_job(app, dataset_id, rows):
                 total=total_rows,
                 message=f'Selesai memproses {success} dari {total_rows} baris',
                 status='completed',
+                errors=errors,
             )
         except Exception as job_error:
             db.session.rollback()
-            dataset_entry = Dataset.query.get(dataset_id)
+            dataset_entry = db.session.get(Dataset, dataset_id)
             if dataset_entry:
                 dataset_entry.status = 'failed'
                 db.session.commit()
@@ -280,8 +269,9 @@ def _process_dataset_job(app, dataset_id, rows):
                 phase='failed',
                 current=success,
                 total=total_rows,
-                message=str(job_error),
+                message='Pemrosesan dataset gagal',
                 status='failed',
+                errors=errors,
             )
             current_app.logger.exception('Dataset job failed: %s', job_error)
         finally:
@@ -309,13 +299,15 @@ def upload_dataset():
     db.session.commit()
 
     try:
-        # Parse file into a DataFrame
-        if file.filename.endswith('.csv'):
+        lower_filename = file.filename.lower()
+        if lower_filename.endswith('.csv'):
             df = pd.read_csv(file)
-        elif file.filename.endswith('.xlsx'):
+        elif lower_filename.endswith('.xlsx'):
             df = pd.read_excel(file)
         else:
-            raise ValueError('Format file tidak didukung')
+            dataset_entry.status = 'failed'
+            db.session.commit()
+            return jsonify({'message': 'Format file tidak didukung (hanya .csv atau .xlsx)'}), 400
 
         rows = df.to_dict(orient='records')
         dataset_entry.row_count = 0
@@ -353,11 +345,12 @@ def get_dataset_status(dataset_id):
     """
     Fetch the current processing progress of a given dataset upload.
     """
-    dataset = Dataset.query.get(dataset_id)
+    dataset = db.session.get(Dataset, dataset_id)
     if not dataset:
         return jsonify({'message': 'Dataset tidak ditemukan'}), 404
 
-    progress = DATASET_JOB_PROGRESS.get(dataset_id, {})
+    with _JOB_PROGRESS_LOCK:
+        progress = dict(DATASET_JOB_PROGRESS.get(dataset_id, {}))
 
     return jsonify({
         'id': dataset.id,
@@ -369,5 +362,6 @@ def get_dataset_status(dataset_id):
         'current': progress.get('current', dataset.row_count or 0),
         'total': progress.get('total', dataset.row_count or 0),
         'message': progress.get('message'),
+        'errors': progress.get('errors', []),
         'uploaded_at': dataset.uploaded_at.isoformat() if dataset.uploaded_at else None,
     }), 200

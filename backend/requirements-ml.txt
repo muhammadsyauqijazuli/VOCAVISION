@@ -1,0 +1,15 @@
+-r requirements.txt
+
+# Model tersimpan dilatih dengan scikit-learn 1.5.2.
+scikit-learn==1.5.2
+numpy==1.26.4
+pandas<3
+shap==0.46.0
+
+# Notebook dan pengujian
+imbalanced-learn
+matplotlib
+seaborn
+ipykernel
+nbconvert
+pytest

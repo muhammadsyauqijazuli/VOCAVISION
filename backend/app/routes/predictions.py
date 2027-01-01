@@ -3,7 +3,7 @@ import uuid
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from ..models import Student, Prediction, SHAPAnalysis, User
-from ..services.ml_service import MLService
+from ..services.ml_service import get_ml_service
 from .. import db
 
 """
@@ -12,7 +12,29 @@ Handles execution of machine learning models and SHAP insight generation.
 """
 
 predictions_bp = Blueprint('predictions', __name__)
-ml_service = MLService()
+
+# Explicit allowlist to prevent mass assignment on Student records
+ALLOWED_STUDENT_UPDATE_FIELDS = frozenset({
+    'nama_siswa',
+    'jam_belajar_per_hari',
+    'presentase_kehadiran',
+    'presentase_kehadiran_efektif',
+    'nilai_rata_rata_raport',
+    'skor_time_management',
+    'jam_tidur',
+    'screen_time',
+    'motivasi_akademik',
+    'skor_skill_level',
+    'gender',
+    'rata_rata_pemasukan_keluarga',
+    'pendidikan_terakhir_orang_tua',
+    'kerja_sampingan',
+    'study_environment',
+    'kompetensi_skill_level',
+    'industry_readiness',
+    'stress_level',
+    'jurusan',
+})
 
 @predictions_bp.route('/single', methods=['POST'])
 @jwt_required()
@@ -21,42 +43,80 @@ def predict_single():
     Execute a single prediction for a student based on input features.
     Creates or updates the student record if necessary, then saves the prediction results.
     """
+    current_user_id = get_jwt_identity()
+    current_user = db.session.get(User, current_user_id)
+    if not current_user:
+        return jsonify({'message': 'User tidak ditemukan'}), 404
+
+    if current_user.role == 'orang_tua':
+        return jsonify({'message': 'Akses ditolak'}), 403
+
     data = request.get_json(silent=True) or {}
     student_id = data.pop('student_id', None)
     user_id = data.pop('user_id', None)
     nisn = data.pop('nisn', None)
-    nama = data.pop('nama_siswa', 'Tanpa Nama')
+    nama = data.pop('nama_siswa', None)
 
-    student = None
-    if student_id:
-        student = Student.query.get(student_id)
-    elif user_id:
-        student = Student.query.filter_by(user_id=user_id).first()
-        if not student:
-            student = Student(
-                user_id=user_id,
-                nisn=nisn or f'AUTO{str(uuid.uuid4())[:8]}',
-                nama_siswa=nama,
-            )
-            db.session.add(student)
-            db.session.flush()
+    # Students may only predict/update their own record
+    if current_user.role == 'siswa':
+        user_id = current_user_id
+        if student_id:
+            target = db.session.get(Student, student_id)
+            if not target:
+                return jsonify({'message': 'Siswa tidak ditemukan'}), 404
+            if target.user_id != current_user_id:
+                return jsonify({'message': 'Akses ditolak'}), 403
+            student = target
+        else:
+            student = Student.query.filter_by(user_id=current_user_id).first()
+            if not student:
+                student = Student(
+                    user_id=current_user_id,
+                    nisn=nisn or f'AUTO{str(uuid.uuid4())[:8]}',
+                    nama_siswa=nama or current_user.nama or 'Tanpa Nama',
+                    nilai_rata_rata_raport=float(data.get('nilai_rata_rata_raport') or 0),
+                )
+                db.session.add(student)
+                db.session.flush()
     else:
-        if not nisn:
-            nisn = f'AUTO{str(uuid.uuid4())[:8]}'
-        student = Student.query.filter_by(nisn=nisn).first()
-        if not student:
-            student = Student(nisn=nisn, nama_siswa=nama)
-            db.session.add(student)
-            db.session.flush()
+        student = None
+        if student_id:
+            student = db.session.get(Student, student_id)
+        elif user_id:
+            student = Student.query.filter_by(user_id=user_id).first()
+            if not student:
+                student = Student(
+                    user_id=user_id,
+                    nisn=nisn or f'AUTO{str(uuid.uuid4())[:8]}',
+                    nama_siswa=nama or 'Tanpa Nama',
+                    nilai_rata_rata_raport=float(data.get('nilai_rata_rata_raport') or 0),
+                )
+                db.session.add(student)
+                db.session.flush()
+        else:
+            if not nisn:
+                nisn = f'AUTO{str(uuid.uuid4())[:8]}'
+            student = Student.query.filter_by(nisn=nisn).first()
+            if not student:
+                student = Student(
+                    nisn=nisn,
+                    nama_siswa=nama or 'Tanpa Nama',
+                    nilai_rata_rata_raport=float(data.get('nilai_rata_rata_raport') or 0),
+                )
+                db.session.add(student)
+                db.session.flush()
 
     if not student:
         return jsonify({'message': 'Siswa tidak ditemukan'}), 404
 
-    # Update student data from payload
+    if nama is not None:
+        student.nama_siswa = nama
+
+    # Update only allowlisted student fields (prevent mass assignment)
     for key, value in data.items():
-        if hasattr(student, key):
+        if key in ALLOWED_STUDENT_UPDATE_FIELDS and hasattr(student, key):
             setattr(student, key, value)
-    if user_id and not student.user_id:
+    if current_user.role in ('admin', 'guru') and user_id and not student.user_id:
         student.user_id = user_id
     db.session.commit()
 
@@ -80,8 +140,8 @@ def predict_single():
         'skor_skill_level': student.skor_skill_level,
     }
 
-    # Execute ML prediction
-    result = ml_service.predict(features)
+    # Execute ML prediction using shared singleton
+    result = get_ml_service().predict(features)
 
     # Save prediction and SHAP analysis to database
     pred = Prediction(
@@ -117,17 +177,19 @@ def get_insight(student_id):
     Retrieve SHAP insights and recommendation factors for a specific student's latest prediction.
     """
     user_id = get_jwt_identity()
-    user = User.query.get(user_id)
-    
+    user = db.session.get(User, user_id)
+    if not user:
+        return jsonify({'message': 'User tidak ditemukan'}), 404
+
     # Resolve student ID (handles both primary key and user_id fallback)
-    student = Student.query.get(student_id)
+    student = db.session.get(Student, student_id)
     if not student:
         student = Student.query.filter_by(user_id=student_id).first()
 
     if not student:
         return jsonify({'message': 'Siswa tidak ditemukan'}), 404
 
-    if user and user.role == 'siswa' and student.user_id != user_id:
+    if user.role == 'siswa' and student.user_id != user_id:
         return jsonify({'message': 'Akses ditolak'}), 403
 
     prediction = Prediction.query.filter_by(student_id=student.id).order_by(Prediction.created_at.desc()).first()

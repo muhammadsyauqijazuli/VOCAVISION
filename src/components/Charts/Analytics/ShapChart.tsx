@@ -126,8 +126,8 @@ export default function ShapChart({
             />
             <Tooltip
               cursor={{ fill: "rgba(87, 80, 241, 0.06)" }}
-              formatter={(value: number) => [
-                Number(value).toFixed(3),
+              formatter={(value) => [
+                Number(value ?? 0).toFixed(3),
                 "Impact",
               ]}
               labelFormatter={(label) =>

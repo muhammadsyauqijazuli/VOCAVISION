@@ -119,7 +119,7 @@ Frontend berkomunikasi dengan backend melalui **REST API** (`/api/*`) dan **WebS
 
 ## Prasyarat
 
-- **Node.js** v18+ dan **npm**
+- **Node.js** 26.15.1 LTS dan **npm** untuk frontend
 - **Python** 3.10+
 - **MySQL** atau **MariaDB** (misalnya via XAMPP, Laragon, atau Docker)
 - **Git**
@@ -127,6 +127,21 @@ Frontend berkomunikasi dengan backend melalui **REST API** (`/api/*`) dan **WebS
 ---
 
 ## Instalasi & Menjalankan
+
+### Node.js di Windows
+
+Versi proyek disimpan di `.nvmrc`. Untuk memasang Node.js secara lokal di folder proyek, jalankan perintah berikut dari root proyek.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install-node.ps1
+.\use-node.ps1
+node --version
+npm --version
+```
+
+`start-dev.bat` otomatis memakai Node.js lokal jika tersedia. Untuk menjalankan perintah npm di terminal, aktifkan versi proyek dengan `.\use-node.ps1`.
+
+Pengujian lokal membandingkan Node.js 22 dan 26 pada build Next.js yang sama. Hasil pengukuran bergantung pada perangkat dan beban kerja. Skrip pengujian tersedia di `scripts/benchmark-node.cjs`.
 
 ### Cara Cepat (Start Bersamaan)
 

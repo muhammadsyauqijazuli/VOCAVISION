@@ -1,11 +1,14 @@
 from flask import Blueprint, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
-from ..models import ParentLink, Student, Prediction, SHAPAnalysis
+from .. import db
+from ..models import ParentLink, Student, Prediction, SHAPAnalysis, User
+from ..utils import role_required
 
 orangtua_bp = Blueprint('orangtua', __name__)
 
 @orangtua_bp.route('/dashboard', methods=['GET'])
 @jwt_required()
+@role_required(['orang_tua', 'admin'])
 def dashboard():
     user_id = get_jwt_identity()
     # Ambil anak-anak yang terhubung
@@ -15,7 +18,7 @@ def dashboard():
 
     result = []
     for link in links:
-        student = Student.query.get(link.student_id)
+        student = db.session.get(Student, link.student_id)
         if not student:
             continue
         pred = Prediction.query.filter_by(student_id=student.id)\
@@ -32,10 +35,9 @@ def dashboard():
 
 @orangtua_bp.route('/shap/<student_id>', methods=['GET'])
 @jwt_required()
+@role_required(['orang_tua', 'guru', 'admin'])
 def shap_analysis(student_id):
-    user_id = get_jwt_identity()
-    # (Dihapus pengecekan ParentLink agar orang tua bisa mencari dan melihat anak mana saja)
-
+    # Preserve parent student search workflow while blocking unauthorized roles (e.g. siswa)
     pred = Prediction.query.filter_by(student_id=student_id)\
             .order_by(Prediction.created_at.desc()).first()
     if not pred:
@@ -50,7 +52,7 @@ def shap_analysis(student_id):
 
     # Jika data SHAP belum digenerate oleh ML, buatkan 5 ringkasan faktor yang bisa dikembangkan
     if not shap_list:
-        student = Student.query.get(student_id)
+        student = db.session.get(Student, student_id)
         if student:
             # Generate 5 suggestions based on actual student data or defaults
             if student.presentase_kehadiran is not None and student.presentase_kehadiran < 95:

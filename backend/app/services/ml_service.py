@@ -1,4 +1,5 @@
 import os
+import threading
 
 import joblib
 import numpy as np
@@ -171,6 +172,7 @@ class MLService:
         self.feature_names = None
         self.train_columns = None
         self.explainer = None
+        self.is_dummy = False
         self.score_threshold_low = 81.83
         self.score_threshold_high = 85.75
         self.load_model()
@@ -209,6 +211,7 @@ class MLService:
                 print(f"SHAP initialization failed: {e}")
                 self.explainer = None
                 
+            self.is_dummy = False
             print(f"Model v{MODEL_VERSION} loaded successfully")
             print(f"  Classifier classes: {list(self.classifier.classes_)}")
             if self.train_columns is not None:
@@ -237,6 +240,7 @@ class MLService:
         self.feature_names = None
         self.train_columns = None
         self.explainer = None
+        self.is_dummy = True
 
     # ----------------------------------------------------------------
     # INPUT NORMALIZATION
@@ -429,6 +433,14 @@ class MLService:
         # One-Hot Encoding using get_dummies (drop_first=True)
         df = pd.get_dummies(df, columns=CATEGORICAL_FEATURES, drop_first=True)
 
+        if self.is_dummy:
+            # Dummy fallback model expects 12 numeric features
+            numeric_df = df.select_dtypes(include=[np.number]).fillna(0.0)
+            values = numeric_df.iloc[0].to_numpy(dtype=float)
+            padded = np.zeros(12, dtype=float)
+            padded[:min(len(values), 12)] = values[:min(len(values), 12)]
+            return pd.DataFrame([padded], columns=[f'feature_{i}' for i in range(12)])
+
         # Align columns to match the training data columns
         if self.train_columns is not None:
             train_cols = list(self.train_columns)
@@ -541,7 +553,7 @@ class MLService:
             'predicted_exam_score': round(predicted_score, 2),
             'risk_status': risk_status,
             'shap_analysis': shap_list,
-            'model_version': MODEL_VERSION,
+            'model_version': f'{MODEL_VERSION}-dummy' if self.is_dummy else MODEL_VERSION,
         }
 
     def _compute_shap(self, processed):
@@ -626,3 +638,17 @@ class MLService:
             return 'Aman'
         else:
             return 'Sangat Aman'
+
+
+_ml_service_instance = None
+_ml_service_lock = threading.Lock()
+
+
+def get_ml_service():
+    """Return a shared, thread-safe MLService singleton instance."""
+    global _ml_service_instance
+    if _ml_service_instance is None:
+        with _ml_service_lock:
+            if _ml_service_instance is None:
+                _ml_service_instance = MLService()
+    return _ml_service_instance

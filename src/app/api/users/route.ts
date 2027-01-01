@@ -14,14 +14,6 @@ async function forwardToBackend(request: Request) {
   }
 
   const incomingUrl = new URL(request.url);
-  const probe = incomingUrl.searchParams.get("probe");
-
-  if (probe === "1") {
-    return NextResponse.json({
-      message: "probe-ok",
-      hasCookie: Boolean(token),
-    });
-  }
 
   const url = new URL(backendUrl("/users/"));
   url.search = incomingUrl.search;

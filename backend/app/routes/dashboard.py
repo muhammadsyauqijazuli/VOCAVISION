@@ -1,8 +1,10 @@
 from flask import Blueprint, jsonify
 from flask_jwt_extended import jwt_required
+from sqlalchemy import func
+from .. import db
 from ..models import Student, Prediction, User
 from ..utils import role_required
-from ..services.ml_service import MLService
+from ..services.ml_service import get_ml_service
 
 
 dashboard_bp = Blueprint('dashboard', __name__)
@@ -12,6 +14,17 @@ Dashboard API Routes.
 Provides aggregated statistics and metrics for the admin and teacher dashboards.
 """
 
+def _latest_predictions_subquery():
+    return (
+        db.session.query(
+            Prediction.student_id,
+            func.max(Prediction.created_at).label('max_created_at'),
+        )
+        .group_by(Prediction.student_id)
+        .subquery()
+    )
+
+
 @dashboard_bp.route('/stats', methods=['GET'])
 @jwt_required()
 @role_required(['admin', 'guru', 'orang_tua'])
@@ -20,24 +33,33 @@ def stats():
     Get global statistics including total students, average predicted scores,
     risk distributions, top risky students, and global feature importances.
     """
-    total_students = Student.query.count()
+    student_agg = db.session.query(
+        func.count(Student.id),
+        func.avg(Student.nilai_rata_rata_raport),
+        func.count(Student.nilai_rata_rata_raport),
+    ).one()
+
+    total_students = int(student_agg[0] or 0)
+    rata_rata_nilai_raport = float(student_agg[1] or 0.0)
+    jumlah_siswa_dinilai = int(student_agg[2] or 0)
+
+    latest_subq = _latest_predictions_subquery()
+    latest_preds_q = (
+        db.session.query(Prediction)
+        .join(
+            latest_subq,
+            (Prediction.student_id == latest_subq.c.student_id)
+            & (Prediction.created_at == latest_subq.c.max_created_at),
+        )
+    )
+
+    # Deduplicate in case two predictions share the exact same timestamp
     latest_preds = {}
-
-    for prediction in Prediction.query.all():
-        current = latest_preds.get(prediction.student_id)
-        if not current:
-            latest_preds[prediction.student_id] = prediction
-            continue
-
-        current_time = current.created_at
-        new_time = prediction.created_at
-        if current_time is None or (new_time is not None and new_time > current_time):
-            latest_preds[prediction.student_id] = prediction
+    for prediction in latest_preds_q.all():
+        latest_preds[prediction.student_id] = prediction
 
     avg_score = 0.0
     scored_students = 0
-    rata_rata_nilai_raport = 0.0
-    jumlah_siswa_dinilai = 0
     risk_counts = {'Beresiko': 0, 'Aman': 0, 'Sangat Aman': 0}
     top_risky_students = []
 
@@ -50,41 +72,40 @@ def stats():
         ordered_predictions = sorted(
             latest_preds.values(),
             key=lambda item: item.predicted_exam_score if item.predicted_exam_score is not None else 10**9,
-        )
+        )[:5]
 
-        for prediction in ordered_predictions[:5]:
-            student = Student.query.get(prediction.student_id)
-            user = User.query.get(student.user_id) if student and student.user_id else None
-            mapped_risk = prediction.risk_status
+        top_ids = [p.student_id for p in ordered_predictions]
+        students_map = {
+            s.id: s for s in Student.query.filter(Student.id.in_(top_ids)).all()
+        } if top_ids else {}
+        user_ids = {s.user_id for s in students_map.values() if s.user_id}
+        users_map = {
+            u.id: u for u in User.query.filter(User.id.in_(user_ids)).all()
+        } if user_ids else {}
+
+        for prediction in ordered_predictions:
+            student = students_map.get(prediction.student_id)
+            user = users_map.get(student.user_id) if student and student.user_id else None
             top_risky_students.append({
                 'student_id': prediction.student_id,
                 'nama': student.nama_siswa if student else '-',
                 'nisn': student.nisn if student else '-',
                 'role': user.role if user else 'siswa',
                 'predicted_score': round(prediction.predicted_exam_score, 2) if prediction.predicted_exam_score is not None else None,
-                'risk_status': mapped_risk,
+                'risk_status': prediction.risk_status,
             })
 
-    student_scores = [student.nilai_rata_rata_raport for student in Student.query.all() if student.nilai_rata_rata_raport is not None]
-    if student_scores:
-        rata_rata_nilai_raport = sum(student_scores) / len(student_scores)
-        jumlah_siswa_dinilai = len(student_scores)
-
-    for prediction in latest_preds.values():
-        risk_status = prediction.risk_status
-        if risk_status in risk_counts:
-            risk_counts[risk_status] += 1
-        elif risk_status == "Aman" and "Aman" not in risk_counts:
-             pass
+        for prediction in latest_preds.values():
+            if prediction.risk_status in risk_counts:
+                risk_counts[prediction.risk_status] += 1
 
     global_shap = []
     try:
-        ml = MLService()
+        ml = get_ml_service()
         if hasattr(ml.classifier, 'feature_importances_'):
             importances = ml.classifier.feature_importances_
             features = ml.train_columns if ml.train_columns is not None else ml.feature_names
             if features is not None and len(features) == len(importances):
-                # Map feature names to readable labels
                 name_map = {
                     'presentase_kehadiran': 'Presentase Kehadiran',
                     'presentase_kehadiran_efektif': 'Libur Tanpa Keterangan',
@@ -101,8 +122,7 @@ def stats():
                         'feature': clean_name,
                         'importance': round(float(imp) * 100, 2)
                     })
-                
-                # Sort descending and keep the top 6 features
+
                 global_shap.sort(key=lambda x: x['importance'], reverse=True)
                 global_shap = global_shap[:6]
     except Exception as e:

@@ -3,6 +3,7 @@ Flask-SQLAlchemy
 Flask-Migrate
 Flask-JWT-Extended
 Flask-CORS
+flask-socketio
 PyMySQL
 python-dotenv
 scikit-learn

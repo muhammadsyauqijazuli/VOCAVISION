@@ -63,38 +63,39 @@ export default async function GuruDashboardPage() {
   }
 
   const token = session.session?.token;
-  const [stats, students] = token
-    ? await Promise.all([fetchDashboardStats(token), fetchStudents(token)])
-    : [{}, [] as DashboardStudentRow[]];
+  const stats = token ? await fetchDashboardStats(token) : {};
 
-  const alertRows = students
+  // Use backend-computed global top risky students (covers all students, not capped at 200)
+  const alertRows = (stats.top_risky_students ?? [])
     .filter((student) => student.risk_status === "Beresiko")
-    .sort(
-      (left, right) =>
-        (left.predicted_score ?? 999) - (right.predicted_score ?? 999),
-    )
     .slice(0, 5)
     .map((student) => ({
-      studentId: student.id,
+      studentId: student.student_id,
       name: student.nama,
       className: "Belum tersedia",
       score: student.predicted_score ?? 0,
-      status: student.risk_status ?? "Beresiko",
+      status: student.risk_status,
     }));
 
   const fallbackAlertRows =
     alertRows.length > 0
       ? alertRows
-      : (stats.top_risky_students ?? [])
-        .filter((student) => student.risk_status === "Beresiko")
-        .slice(0, 5)
-        .map((student) => ({
-          studentId: student.student_id,
-          name: student.nama,
-          className: "Belum tersedia",
-          score: student.predicted_score ?? 0,
-          status: student.risk_status,
-        }));
+      : token
+        ? (await fetchStudents(token))
+            .filter((student) => student.risk_status === "Beresiko")
+            .sort(
+              (left, right) =>
+                (left.predicted_score ?? 999) - (right.predicted_score ?? 999),
+            )
+            .slice(0, 5)
+            .map((student) => ({
+              studentId: student.id,
+              name: student.nama,
+              className: "Belum tersedia",
+              score: student.predicted_score ?? 0,
+              status: student.risk_status ?? "Beresiko",
+            }))
+        : [];
 
   return (
     <TeacherDashboard

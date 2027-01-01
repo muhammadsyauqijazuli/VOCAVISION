@@ -58,10 +58,12 @@ export async function GET(request: Request) {
     });
 
     const headers = copyResponseHeaders(resp);
-    headers.set(
-      "content-disposition",
-      `attachment; filename="${studentFileName(studentId)}"`,
-    );
+    if (!headers.get("content-disposition")) {
+      headers.set(
+        "content-disposition",
+        `attachment; filename="${studentFileName(studentId)}"`,
+      );
+    }
 
     // Always buffer response to avoid 0KB / incomplete downloads
     const arrayBuffer = await resp.arrayBuffer();

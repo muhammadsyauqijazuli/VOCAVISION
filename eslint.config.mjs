@@ -1,19 +1,14 @@
-import { dirname } from "path";
-import { fileURLToPath } from "url";
-import { FlatCompat } from "@eslint/eslintrc";
+import nextVitals from "eslint-config-next/core-web-vitals";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-
-const compat = new FlatCompat({
-  baseDirectory: __dirname,
-});
-
-const eslintConfig = [
-  ...compat.extends("next/core-web-vitals"),
+export default [
+  ...nextVitals,
   {
-    ignores: [".next/**", "node_modules/**"],
+    ignores: [".next/**", "node_modules/**", "src/generated/**", ".runtime/**"],
+  },
+  {
+    rules: {
+      // Keep existing effect patterns visible while migrating to the newer rules.
+      "react-hooks/set-state-in-effect": "warn",
+    },
   },
 ];
-
-export default eslintConfig;

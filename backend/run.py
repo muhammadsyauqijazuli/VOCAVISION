@@ -26,7 +26,9 @@ for noisy_logger in [
 # Keep app-level loggers at INFO
 logging.getLogger('app').setLevel(logging.INFO)
 
-print(f"Flask app database URI: {app.config['SQLALCHEMY_DATABASE_URI']}")
+db_uri = app.config.get('SQLALCHEMY_DATABASE_URI', '')
+masked_uri = db_uri.split('@')[-1] if '@' in db_uri else db_uri
+print(f"Flask app database target: {masked_uri}")
 logger.info("Flask app initialized successfully")
 
 from app import socketio

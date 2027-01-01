@@ -28,8 +28,8 @@ export function DonutChart({ data }: PropsType) {
         vertical: 5,
       },
       formatter: (legendName, opts) => {
-        const { seriesPercent } = opts.w.globals;
-        return `${legendName}: ${seriesPercent[opts.seriesIndex]}%`;
+        const percent = opts?.w?.globals?.seriesPercent?.[opts.seriesIndex] ?? 0;
+        return `${legendName}: ${percent}%`;
       },
     },
     plotOptions: {

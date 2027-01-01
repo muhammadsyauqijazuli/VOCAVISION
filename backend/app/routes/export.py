@@ -2,10 +2,13 @@ import io
 from collections import Counter
 from datetime import datetime
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
 
 from flask import Blueprint, request, jsonify, make_response
-from flask_jwt_extended import jwt_required
-from ..models import Student, Prediction, SHAPAnalysis, Intervention, User
+from flask_jwt_extended import jwt_required, get_jwt_identity
+from sqlalchemy import func
+from .. import db
+from ..models import Student, Prediction, SHAPAnalysis, Intervention, User, ParentLink
 
 from reportlab.graphics.charts.barcharts import VerticalBarChart
 from reportlab.graphics.charts.piecharts import Pie
@@ -62,19 +65,31 @@ def _format_datetime(dt):
     return str(dt)
 
 
+def _xml_safe(value: Any) -> str:
+    return xml_escape(str(value if value is not None else ''))
+
+
 def build_latest_prediction_map():
+    latest_subq = (
+        db.session.query(
+            Prediction.student_id,
+            func.max(Prediction.created_at).label('max_created_at'),
+        )
+        .group_by(Prediction.student_id)
+        .subquery()
+    )
+    preds = (
+        db.session.query(Prediction)
+        .join(
+            latest_subq,
+            (Prediction.student_id == latest_subq.c.student_id)
+            & (Prediction.created_at == latest_subq.c.max_created_at),
+        )
+        .all()
+    )
     latest_by_student_id = {}
-
-    for prediction in Prediction.query.all():
-        current = latest_by_student_id.get(prediction.student_id)
-        if current is None:
-            latest_by_student_id[prediction.student_id] = prediction
-            continue
-
-        current_time = current.created_at
-        new_time = prediction.created_at
-        if current_time is None or (new_time is not None and new_time > current_time):
-            latest_by_student_id[prediction.student_id] = prediction
+    for prediction in preds:
+        latest_by_student_id[prediction.student_id] = prediction
 
     return latest_by_student_id
 
@@ -152,7 +167,7 @@ def _draw_vocavision_header_footer(canvas, doc):
 
 def _build_risk_pie_chart(rows):
     counts = Counter(row.get('risk_status') or 'Belum Ada Prediksi' for row in rows)
-    labels = ['Rendah', 'Netral', 'Tinggi', 'Belum Ada Prediksi']
+    labels = ['Beresiko', 'Aman', 'Sangat Aman', 'Belum Ada Prediksi']
     values = [counts.get(label, 0) for label in labels]
 
     drawing = Drawing(250, 220)
@@ -231,7 +246,7 @@ def _build_attendance_bar_chart(rows):
         return drawing
 
     averages = [round(float(row['predicted_score']), 2) for row in attendance_rows]
-    labels = [(row.get('nama') or '')[:12] for row in attendance_rows]
+    labels = [(row.get('nama_siswa') or row.get('nama') or '')[:12] for row in attendance_rows]
 
 
     drawing = Drawing(420, 220)
@@ -258,7 +273,7 @@ def _build_attendance_bar_chart(rows):
 def _build_top_risky_students_table(rows):
     risky_rows = [
         row for row in rows
-        if row.get('risk_status') in {'Rendah', 'Netral'} and isinstance(row.get('predicted_score'), (int, float))
+        if row.get('risk_status') in {'Beresiko', 'Aman'} and isinstance(row.get('predicted_score'), (int, float))
     ]
     risky_rows.sort(key=lambda item: float(item['predicted_score']))
 
@@ -348,7 +363,7 @@ def _interventions_for_student(student_id: str):
 
 
 def _build_student_report(student_id: str):
-    student = Student.query.get(student_id)
+    student = db.session.get(Student, student_id)
     if not student:
         return None, ('Siswa tidak ditemukan', 404)
 
@@ -359,11 +374,11 @@ def _build_student_report(student_id: str):
     shap_rows = _shap_rows_for_prediction(prediction.id)
     interventions = _interventions_for_student(student_id)
 
+    guru_ids = {i.guru_id for i in interventions if i.guru_id}
     guru_names: dict[str, str] = {}
-    for intervention in interventions:
-        if intervention.guru_id and intervention.guru_id not in guru_names:
-            guru = User.query.get(intervention.guru_id)
-            guru_names[intervention.guru_id] = guru.nama if guru else '-'
+    if guru_ids:
+        for guru in User.query.filter(User.id.in_(guru_ids)).all():
+            guru_names[guru.id] = guru.nama or '-'
 
     report = {
         'student': student,
@@ -612,19 +627,7 @@ def _student_appendix_rows(report: dict[str, Any]):
 
 
 def _latest_predictions_by_student():
-    latest = {}
-    for prediction in Prediction.query.all():
-        current = latest.get(prediction.student_id)
-        if current is None:
-            latest[prediction.student_id] = prediction
-            continue
-
-        current_time = current.created_at
-        new_time = prediction.created_at
-        if current_time is None or (new_time is not None and new_time > current_time):
-            latest[prediction.student_id] = prediction
-
-    return latest
+    return build_latest_prediction_map()
 
 
 def _analytics_dashboard_rows():
@@ -789,14 +792,14 @@ def _analytics_report_pdf():
             _build_attendance_bar_chart(rows),
             Table([
                 [Paragraph('<font color="#64748B" size="8"><b>Risk snapshot</b></font>', styles['BodyText'])],
-                [Paragraph(f'<font color="#0F172A" size="18"><b>{summary["risk_counts"]["Rendah"]}</b></font>', styles['BodyText'])],
-                [Paragraph('<font color="#64748B" size="8">Rendah</font>', styles['BodyText'])],
+                [Paragraph(f'<font color="#0F172A" size="18"><b>{summary["risk_counts"]["Beresiko"]}</b></font>', styles['BodyText'])],
+                [Paragraph('<font color="#64748B" size="8">Beresiko</font>', styles['BodyText'])],
                 [Spacer(1, 5)],
-                [Paragraph(f'<font color="#0F172A" size="18"><b>{summary["risk_counts"]["Netral"]}</b></font>', styles['BodyText'])],
-                [Paragraph('<font color="#64748B" size="8">Netral</font>', styles['BodyText'])],
+                [Paragraph(f'<font color="#0F172A" size="18"><b>{summary["risk_counts"]["Aman"]}</b></font>', styles['BodyText'])],
+                [Paragraph('<font color="#64748B" size="8">Aman</font>', styles['BodyText'])],
                 [Spacer(1, 5)],
-                [Paragraph(f'<font color="#0F172A" size="18"><b>{summary["risk_counts"]["Tinggi"]}</b></font>', styles['BodyText'])],
-                [Paragraph('<font color="#64748B" size="8">Tinggi</font>', styles['BodyText'])],
+                [Paragraph(f'<font color="#0F172A" size="18"><b>{summary["risk_counts"]["Sangat Aman"]}</b></font>', styles['BodyText'])],
+                [Paragraph('<font color="#64748B" size="8">Sangat Aman</font>', styles['BodyText'])],
             ], colWidths=[250])
         ]]
         chart_table = Table(chart_row, colWidths=[260, 260])
@@ -891,8 +894,8 @@ def _student_report_pdf(report: dict[str, Any]):
 
         story.append(Table([
             [Paragraph('REPORT AKADEMIK PER SISWA', ParagraphStyle(name='StudentHeroKicker', fontName='Helvetica-Bold', fontSize=12, textColor=colors.HexColor('#DCFCE7'), leading=14))],
-            [Paragraph(student.nama_siswa, title_style)],
-            [Paragraph(f'NISN {student.nisn} • Status {prediction.risk_status} • Prediksi {"-" if prediction.predicted_exam_score is None else f"{prediction.predicted_exam_score:.2f}"}', subtitle_style)],
+            [Paragraph(_xml_safe(student.nama_siswa), title_style)],
+            [Paragraph(f'NISN {_xml_safe(student.nisn)} • Status {_xml_safe(prediction.risk_status)} • Prediksi {"-" if prediction.predicted_exam_score is None else f"{prediction.predicted_exam_score:.2f}"}', subtitle_style)],
         ], colWidths=[520], style=TableStyle([
             ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#1F6F5F')),
             ('BOX', (0, 0), (-1, -1), 0.6, colors.HexColor('#1F6F5F')),
@@ -939,7 +942,7 @@ def _student_report_pdf(report: dict[str, Any]):
         story.append(metrics)
         story.append(Spacer(1, 10))
 
-        story.append(Paragraph(insight['summary_text'], styles['SmallMuted']))
+        story.append(Paragraph(_xml_safe(insight['summary_text']), styles['SmallMuted']))
         story.append(Spacer(1, 8))
 
         insight_table = Table([[
@@ -947,9 +950,9 @@ def _student_report_pdf(report: dict[str, Any]):
             Paragraph('<font color="#64748B" size="8"><b>Perhatian</b></font>', styles['BodyText']),
             Paragraph('<font color="#64748B" size="8"><b>Tindak lanjut</b></font>', styles['BodyText']),
         ], [
-            Paragraph('<br/>'.join([f'• {item}' for item in insight['strengths'][:3]]) or '• Belum ada poin yang tercatat.', styles['BodyText']),
-            Paragraph('<br/>'.join([f'• {item}' for item in insight['concerns'][:3]]) or '• Belum ada poin yang tercatat.', styles['BodyText']),
-            Paragraph('<br/>'.join([f'• {item}' for item in insight['actions'][:3]]) or '• Belum ada poin yang tercatat.', styles['BodyText']),
+            Paragraph('<br/>'.join([f'• {_xml_safe(item)}' for item in insight['strengths'][:3]]) or '• Belum ada poin yang tercatat.', styles['BodyText']),
+            Paragraph('<br/>'.join([f'• {_xml_safe(item)}' for item in insight['concerns'][:3]]) or '• Belum ada poin yang tercatat.', styles['BodyText']),
+            Paragraph('<br/>'.join([f'• {_xml_safe(item)}' for item in insight['actions'][:3]]) or '• Belum ada poin yang tercatat.', styles['BodyText']),
         ]], colWidths=[170, 170, 170])
         insight_table.setStyle(TableStyle([
             ('VALIGN', (0, 0), (-1, -1), 'TOP'),
@@ -966,7 +969,7 @@ def _student_report_pdf(report: dict[str, Any]):
         if insight['top_shap_texts']:
             story.append(Paragraph('Faktor SHAP Utama', styles['BodyLead']))
             story.append(Spacer(1, 4))
-            shap_lines = ''.join([f'<br/>• {text}' for text in insight['top_shap_texts']])
+            shap_lines = ''.join([f'<br/>• {_xml_safe(text)}' for text in insight['top_shap_texts']])
             story.append(Paragraph(shap_lines, styles['SmallMuted']))
             story.append(Spacer(1, 8))
 
@@ -1055,12 +1058,33 @@ def _student_report_excel(report: dict[str, Any]):
     return buffer
 
 
+def _can_access_student_export(user, student_id: str) -> bool:
+    if not user:
+        return False
+    if user.role in ('admin', 'guru'):
+        return True
+    if user.role == 'siswa':
+        student = db.session.get(Student, student_id)
+        return bool(student and student.user_id == user.id)
+    if user.role == 'orang_tua':
+        return bool(ParentLink.query.filter_by(parent_id=user.id, student_id=student_id).first())
+    return False
+
+
 @export_bp.route('/pdf', methods=['GET'])
 @jwt_required()
 def export_pdf():
     try:
+        user_id = get_jwt_identity()
+        user = db.session.get(User, user_id)
+        if not user:
+            return jsonify({'message': 'User tidak ditemukan'}), 404
+
         student_id = request.args.get('student_id')
         if student_id:
+            if not _can_access_student_export(user, student_id):
+                return jsonify({'message': 'Akses ditolak'}), 403
+
             report, error = _build_student_report(student_id)
             if error:
                 message, status_code = error
@@ -1072,7 +1096,6 @@ def export_pdf():
             print("[export/pdf] student export result:", student_id, "bytes=", buffer_bytes)
 
             if buffer_bytes <= 0:
-                # Prevent returning an empty PDF with HTTP 200
                 return jsonify({
                     'message': 'PDF buffer is empty',
                     'student_id': student_id,
@@ -1081,6 +1104,9 @@ def export_pdf():
             student_slug = _slugify_filename(report['student'].nama_siswa)
             filename = f'laporan-{student_slug}-{student_id}.pdf'
         else:
+            if user.role not in ('admin', 'guru'):
+                return jsonify({'message': 'Akses ditolak'}), 403
+
             buffer = _analytics_report_pdf()
             buffer_bytes = len(buffer.getvalue()) if buffer else 0
             if buffer_bytes <= 0:
@@ -1098,7 +1124,7 @@ def export_pdf():
         return response
     except Exception as e:
         print("[export/pdf] top-level error:", repr(e))
-        return jsonify({'message': 'Gagal membuat PDF', 'error': str(e)}), 500
+        return jsonify({'message': 'Gagal membuat PDF'}), 500
 
 
 
@@ -1106,9 +1132,17 @@ def export_pdf():
 @jwt_required()
 def export_excel():
     try:
+        user_id = get_jwt_identity()
+        user = db.session.get(User, user_id)
+        if not user:
+            return jsonify({'message': 'User tidak ditemukan'}), 404
+
         student_id = request.args.get('student_id')
         if not student_id:
             return jsonify({'message': 'student_id diperlukan'}), 400
+
+        if not _can_access_student_export(user, student_id):
+            return jsonify({'message': 'Akses ditolak'}), 403
 
         report, error = _build_student_report(student_id)
         if error:
@@ -1126,4 +1160,5 @@ def export_excel():
         response.headers['Content-Length'] = str(len(excel_bytes))
         return response
     except Exception as e:
-        return jsonify({'message': 'Gagal membuat Excel', 'error': str(e)}), 500
+        print("[export/excel] top-level error:", repr(e))
+        return jsonify({'message': 'Gagal membuat Excel'}), 500

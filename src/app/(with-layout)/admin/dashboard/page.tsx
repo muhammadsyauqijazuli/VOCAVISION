@@ -2,6 +2,7 @@ import { auth } from "@/lib/auth";
 import { backendUrl } from "@/lib/auth/backend-auth";
 import { RiskDistributionChart } from "@/components/admin/risk-distribution-chart";
 import { headers } from "next/headers";
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import { RiskBadge } from "@/components/guru/RiskBadge";
 import {
@@ -252,12 +253,12 @@ export default async function AdminDashboardPage() {
           <p className="mt-1 text-sm text-dark-4 dark:text-dark-6">
             Manajemen akun admin, guru, dan siswa.
           </p>
-          <a
+          <Link
             href="/admin/users"
             className="mt-5 inline-flex text-sm font-semibold text-primary hover:underline"
           >
             Buka User Manager &rarr;
-          </a>
+          </Link>
         </div>
 
         <div className="group relative overflow-hidden rounded-2xl border border-stroke bg-white p-6 shadow-1 transition-all duration-300 hover:-translate-y-1 hover:shadow-3 dark:border-dark-3 dark:bg-gray-dark">
@@ -270,12 +271,12 @@ export default async function AdminDashboardPage() {
           <p className="mt-1 text-sm text-dark-4 dark:text-dark-6">
             Perbarui dataset ML untuk prediksi terbaru.
           </p>
-          <a
+          <Link
             href="/admin/dataset"
             className="mt-5 inline-flex text-sm font-semibold text-primary hover:underline"
           >
             Buka Dataset Uploader &rarr;
-          </a>
+          </Link>
         </div>
       </section>
     </div>

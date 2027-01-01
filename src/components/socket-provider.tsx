@@ -69,25 +69,51 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
     if (session?.user?.id && session?.user?.role === "siswa") {
       fetchNotifications();
 
-      const socketInstance = io("http://localhost:5000", {
-        withCredentials: true,
-      });
+      let socketInstance: Socket | null = null;
+      let cancelled = false;
 
-      socketInstance.on("connect", () => {
-        // Emit join event using user_id; the backend will resolve the corresponding student_id.
-        socketInstance.emit("join", { user_id: session.user.id });
-      });
+      const backendApiBase = (
+        process.env.NEXT_PUBLIC_BACKEND_URL ?? "http://localhost:5000/api"
+      ).replace(/\/api\/?$/, "");
 
-      socketInstance.on("notification", (notif: Notification) => {
-        toast.info("Notifikasi Baru", { description: notif.message });
-        setNotifications((prev) => [notif, ...prev]);
-        setUnreadCount((prev) => prev + 1);
-      });
+      const connectSocket = async () => {
+        try {
+          const res = await fetch("/api/auth/socket-token", {
+            credentials: "include",
+            cache: "no-store",
+          });
+          if (!res.ok || cancelled) return;
+          const { token } = (await res.json()) as { token?: string };
+          if (!token || cancelled) return;
 
-      setSocket(socketInstance);
+          socketInstance = io(backendApiBase, {
+            withCredentials: true,
+          });
+
+          socketInstance.on("connect", () => {
+            socketInstance?.emit("join", {
+              token,
+              user_id: session.user.id,
+            });
+          });
+
+          socketInstance.on("notification", (notif: Notification) => {
+            toast.info("Notifikasi Baru", { description: notif.message });
+            setNotifications((prev) => [notif, ...prev]);
+            setUnreadCount((prev) => prev + 1);
+          });
+
+          setSocket(socketInstance);
+        } catch (err) {
+          console.error("Failed to initialize socket:", err);
+        }
+      };
+
+      void connectSocket();
 
       return () => {
-        socketInstance.disconnect();
+        cancelled = true;
+        socketInstance?.disconnect();
       };
     }
   }, [session?.user?.id, session?.user?.role]);

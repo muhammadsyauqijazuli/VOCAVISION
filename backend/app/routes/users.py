@@ -1,11 +1,14 @@
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from werkzeug.security import generate_password_hash
 from ..models import User, Student
 from .. import db
 from ..utils import role_required
 
 users_bp = Blueprint('users', __name__)
+VALID_ROLES = frozenset({'admin', 'guru', 'siswa', 'orang_tua'})
 
 
 def normalize_nisn(nisn):
@@ -41,7 +44,7 @@ def sync_student_account(student):
     password_hash = generate_password_hash(normalized_nisn)
     student_name = student.nama_siswa or f'Siswa {normalized_nisn}'
 
-    user = User.query.get(student.user_id) if student.user_id else None
+    user = db.session.get(User, student.user_id) if student.user_id else None
 
     created_user = False
     if not user:
@@ -65,21 +68,17 @@ def sync_student_account(student):
 
 
 def get_student_sync_summary():
-    students = Student.query.all()
-    linked_students = 0
-    orphan_students = 0
-
-    for student in students:
-        user_exists = bool(student.user_id and User.query.get(student.user_id))
-        if user_exists:
-            linked_students += 1
-        else:
-            orphan_students += 1
+    total_students = int(db.session.query(func.count(Student.id)).scalar() or 0)
+    linked_students = int(
+        db.session.query(func.count(Student.id))
+        .join(User, Student.user_id == User.id)
+        .scalar() or 0
+    )
 
     return {
-        'total_students': len(students),
+        'total_students': total_students,
         'linked_students': linked_students,
-        'orphan_students': orphan_students,
+        'orphan_students': max(total_students - linked_students, 0),
     }
 
 @users_bp.route('/', methods=['GET'])
@@ -142,9 +141,12 @@ def get_users():
 @jwt_required()
 @role_required(['admin'])
 def create_user():
-    data = request.get_json()
-    if not data or not all(k in data for k in ('nama', 'email', 'password', 'role')):
+    data = request.get_json(silent=True) or {}
+    if not all(data.get(k) for k in ('nama', 'email', 'password', 'role')):
         return jsonify({'message': 'Data tidak lengkap'}), 400
+
+    if data['role'] not in VALID_ROLES:
+        return jsonify({'message': 'Role tidak valid'}), 400
 
     if User.query.filter_by(email=data['email']).first():
         return jsonify({'message': 'Email sudah digunakan'}), 409
@@ -168,21 +170,24 @@ def create_user():
 @jwt_required()
 @role_required(['admin'])
 def update_user(user_id):
-    user = User.query.get(user_id)
+    user = db.session.get(User, user_id)
     if not user:
         return jsonify({'message': 'User tidak ditemukan'}), 404
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     if 'nama' in data:
         user.nama = data['nama']
     if 'email' in data:
-        # Cek duplikasi
-        existing = User.query.filter_by(email=data['email']).first()
-        if existing and existing.id != user.id:
-            return jsonify({'message': 'Email sudah digunakan'}), 409
-        user.email = data['email']
+        new_email = data['email']
+        if new_email:
+            existing = User.query.filter_by(email=new_email).first()
+            if existing and existing.id != user.id:
+                return jsonify({'message': 'Email sudah digunakan'}), 409
+        user.email = new_email
     if 'role' in data:
+        if data['role'] not in VALID_ROLES:
+            return jsonify({'message': 'Role tidak valid'}), 400
         user.role = data['role']
-    if 'password' in data:
+    if 'password' in data and data['password']:
         user.password_hash = generate_password_hash(data['password'])
     db.session.commit()
     return jsonify({'message': 'User diperbarui'}), 200
@@ -191,12 +196,16 @@ def update_user(user_id):
 @jwt_required()
 @role_required(['admin'])
 def delete_user(user_id):
-    user = User.query.get(user_id)
+    user = db.session.get(User, user_id)
     if not user:
         return jsonify({'message': 'User tidak ditemukan'}), 404
-    db.session.delete(user)
-    db.session.commit()
-    return jsonify({'message': 'User dihapus'}), 200
+    try:
+        db.session.delete(user)
+        db.session.commit()
+        return jsonify({'message': 'User dihapus'}), 200
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({'message': 'User tidak dapat dihapus karena masih terhubung ke data lain'}), 409
 
 
 @users_bp.route('/sync/student-summary', methods=['GET'])
@@ -216,14 +225,18 @@ def sync_students():
     skipped_students = 0
     errors = []
 
+    existing_user_ids = {row[0] for row in db.session.query(User.id).all()}
+
     for student in students:
         try:
-            user_exists = bool(student.user_id and User.query.get(student.user_id))
+            user_exists = bool(student.user_id and student.user_id in existing_user_ids)
             if user_exists:
                 linked_students += 1
                 continue
 
             created_users += 1 if sync_student_account(student) else 0
+            if student.user_id:
+                existing_user_ids.add(student.user_id)
             linked_students += 1
         except Exception as error:
             skipped_students += 1
@@ -242,6 +255,6 @@ def sync_students():
         'created_users': created_users,
         'skipped_students': skipped_students,
         'errors': errors,
-        'login_note': 'Email akun siswa: NISN@siswa.local, password default: NISN.',
+        'login_note': 'Login siswa menggunakan NISN sebagai username dan password default: NISN.',
     }), 200
 
