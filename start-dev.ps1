@@ -45,7 +45,7 @@ if ($frontendRunning) {
 if ($listeners.Port -contains 5000) {
     Write-Host 'Port 5000 is already in use. Backend startup skipped.'
 } elseif ($CheckOnly) {
-    Write-Host 'Backend can be started.'
+    Write-Host 'Backend can be started bro.'
 } else {
     if (Test-Path (Join-Path $backend '.venv\venv312\Scripts\python.exe')) {
         $command = '.venv\venv312\Scripts\python.exe run.py'
